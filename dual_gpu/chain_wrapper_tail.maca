@@ -1,0 +1,14 @@
+extern "C" __attribute__((visibility("default"))) int iv_chain_swiglu(
+ void* output, uint64_t output_bytes, const void* packed, uint64_t packed_bytes,
+ uint32_t rows, void* stream) {
+ if(!output||!packed||!stream)return -1;
+ if(rows==0||rows>32768||rows%8)return -2;
+ const uint64_t ob=uint64_t(rows)*18944*2,ib=uint64_t(rows)*37888*2;
+ if(output_bytes<ob||packed_bytes<ib)return -3;
+ const uintptr_t a=reinterpret_cast<uintptr_t>(output),b=reinterpret_cast<uintptr_t>(packed);
+ if(((a|b)&15)||a>UINTPTR_MAX-ob||b>UINTPTR_MAX-ib||!(a+ob<=b||b+ib<=a))return -4;
+ ivSwiGLURows<<<dim3(10,rows,1),256,0,reinterpret_cast<hcStream_t>(stream)>>>(
+ static_cast<cuda_bfloat16*>(output),static_cast<const cuda_bfloat16*>(packed)+18944,
+ static_cast<const cuda_bfloat16*>(packed));
+ return int(mcGetLastError());
+}

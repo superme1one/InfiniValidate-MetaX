@@ -1,0 +1,37 @@
+--- a/csrc/layers/mlp/mlp.cpp
++++ b/csrc/layers/mlp/mlp.cpp
+@@ -1,6 +1,7 @@
+ #include "mlp.hpp"
+ #include "../../global_state/global_state.hpp"
+ #include "infinicore/ops.hpp"
++#include "pair_model.hpp"
+ 
+ namespace infinilm::layers::mlp {
+ 
+@@ -27,6 +28,8 @@
+ }
+ 
+ infinicore::Tensor MLP::forward(const infinicore::Tensor &hidden_states) const {
++    auto paired=iv_pair_try(this,hidden_states,*gate_up_proj_,*down_proj_,use_bias_);
++    if(paired)return paired;
+     // 1. Project to gate and up
+     auto hidden_states_mutable = hidden_states;
+     auto [gate, up] = gate_up_proj_->forward_split(hidden_states_mutable);
+--- a/csrc/layers/quantization/none_quantization.cpp
++++ b/csrc/layers/quantization/none_quantization.cpp
+@@ -16,6 +16,7 @@
+ class __attribute__((visibility("hidden"))) MlpLayout final : public NoneQuantization {
+  infinicore::Tensor original_,packed_;
+ public:
++ infinicore::Tensor iv_pair_view(const infinicore::Tensor& original) const { if(original->data()!=original_->data()) throw std::runtime_error("pair original gate owner"); return packed_; }
+  explicit MlpLayout(infinicore::Tensor weight):original_(weight),packed_(weight->permute({1,0})->contiguous()) {
+    infinicore::context::syncStream();++iv_packed;
+  }
+@@ -34,6 +35,7 @@
+  }
+ };
+ }
++__attribute__((visibility("hidden"))) infinicore::Tensor iv_pair_packed_gate(const BaseQuantization* q,const infinicore::Tensor& original) { const auto* p=dynamic_cast<const MlpLayout*>(q); if(!p) throw std::runtime_error("pair gate quantization identity"); return p->iv_pair_view(original); }
+ extern "C" unsigned long long iv_mlp_gate(){return iv_gate.load();}
+ extern "C" unsigned long long iv_mlp_down(){return iv_down.load();}
+ extern "C" unsigned long long iv_mlp_fallback(){return iv_fallback.load();}
