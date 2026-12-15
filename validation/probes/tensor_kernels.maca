@@ -1,0 +1,609 @@
+#include <maca_fp16.h>
+#include <mcr/mc_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace {
+
+constexpr int kThreads = 256;
+
+void checkCuda(mcError_t status, const char *expression) {
+    if (status != mcSuccess) {
+        std::ostringstream message;
+        message << expression << " failed: " << mcGetErrorString(status)
+                << " (" << static_cast<int>(status) << ")";
+        throw std::runtime_error(message.str());
+    }
+}
+
+#define CHECK_CUDA(expression) checkCuda((expression), #expression)
+
+template <typename T>
+class DeviceBuffer {
+public:
+    explicit DeviceBuffer(size_t count) : _count(count) {
+        CHECK_CUDA(mcMalloc(reinterpret_cast<void **>(&_data), count * sizeof(T)));
+    }
+
+    ~DeviceBuffer() {
+        if (_data != nullptr) {
+            mcFree(_data);
+        }
+    }
+
+    DeviceBuffer(const DeviceBuffer &) = delete;
+    DeviceBuffer &operator=(const DeviceBuffer &) = delete;
+
+    T *data() {
+        return _data;
+    }
+
+    const T *data() const {
+        return _data;
+    }
+
+    size_t bytes() const {
+        return _count * sizeof(T);
+    }
+
+private:
+    T *_data = nullptr;
+    size_t _count = 0;
+};
+
+__global__ void divF32Kernel(
+    float *output,
+    const float *lhs,
+    const float *rhs,
+    size_t count) {
+    const size_t index =
+        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        output[index] = lhs[index] / rhs[index];
+    }
+}
+
+__global__ void divF16Kernel(
+    half *output,
+    const half *lhs,
+    const half *rhs,
+    size_t count) {
+    const size_t index =
+        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        output[index] = __float2half(
+            __half2float(lhs[index]) / __half2float(rhs[index]));
+    }
+}
+
+__global__ void divStridedF32Kernel(
+    float *output,
+    const float *lhs,
+    const float *rhs,
+    size_t rows,
+    size_t columns,
+    size_t lhs_stride,
+    size_t rhs_stride) {
+    const size_t index =
+        static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t count = rows * columns;
+    if (index < count) {
+        const size_t row = index / columns;
+        const size_t column = index % columns;
+        output[index] =
+            lhs[row * lhs_stride + column] / rhs[row * rhs_stride + column];
+    }
+}
+
+template <typename T>
+__device__ float valueAsFloat(T value);
+
+template <>
+__device__ float valueAsFloat<float>(float value) {
+    return value;
+}
+
+template <>
+__device__ float valueAsFloat<half>(half value) {
+    return __half2float(value);
+}
+
+template <typename T>
+__global__ void reduceKernel(
+    float *output,
+    const T *input,
+    size_t outer_size,
+    size_t reduce_size,
+    size_t inner_size,
+    bool calculate_mean) {
+    const size_t output_index = blockIdx.x;
+    const size_t output_count = outer_size * inner_size;
+    if (output_index >= output_count) {
+        return;
+    }
+
+    const size_t outer_index = output_index / inner_size;
+    const size_t inner_index = output_index % inner_size;
+    float partial = 0.0f;
+    for (size_t reduction_index = threadIdx.x;
+         reduction_index < reduce_size;
+         reduction_index += blockDim.x) {
+        const size_t input_index =
+            (outer_index * reduce_size + reduction_index) * inner_size
+            + inner_index;
+        partial += valueAsFloat(input[input_index]);
+    }
+
+    __shared__ float partials[kThreads];
+    partials[threadIdx.x] = partial;
+    __syncthreads();
+
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            partials[threadIdx.x] += partials[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        float value = partials[0];
+        if (calculate_mean) {
+            value /= static_cast<float>(reduce_size);
+        }
+        output[output_index] = value;
+    }
+}
+
+size_t elementCount(const std::vector<size_t> &shape) {
+    size_t result = 1;
+    for (size_t dimension : shape) {
+        result *= dimension;
+    }
+    return result;
+}
+
+std::string shapeString(const std::vector<size_t> &shape) {
+    std::ostringstream stream;
+    stream << "[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (i != 0) {
+            stream << ",";
+        }
+        stream << shape[i];
+    }
+    stream << "]";
+    return stream.str();
+}
+
+float lhsValue(size_t index) {
+    return static_cast<float>(static_cast<int>(index % 29) - 14) * 0.1875f
+           + 0.3125f;
+}
+
+float rhsValue(size_t index) {
+    float result =
+        static_cast<float>(static_cast<int>(index % 17) - 8) * 0.15625f;
+    if (std::fabs(result) < 0.125f) {
+        result = index % 2 == 0 ? 0.75f : -0.75f;
+    }
+    return result;
+}
+
+float reduceValue(size_t index) {
+    return static_cast<float>(static_cast<int>(index % 37) - 18) * 0.0625f
+           + static_cast<float>(index % 5) * 0.03125f;
+}
+
+void requireClose(
+    const std::string &case_name,
+    const std::vector<float> &actual,
+    const std::vector<float> &expected,
+    float atol,
+    float rtol) {
+    if (actual.size() != expected.size()) {
+        throw std::runtime_error(case_name + ": result size mismatch");
+    }
+
+    float max_absolute_error = 0.0f;
+    float max_relative_error = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const float actual_value = actual[i];
+        const float expected_value = expected[i];
+        if (std::isnan(expected_value)) {
+            if (!std::isnan(actual_value)) {
+                throw std::runtime_error(
+                    case_name + ": NaN mismatch at index " + std::to_string(i));
+            }
+            continue;
+        }
+        if (std::isinf(expected_value)) {
+            if (!std::isinf(actual_value)
+                || std::signbit(actual_value) != std::signbit(expected_value)) {
+                throw std::runtime_error(
+                    case_name + ": infinity mismatch at index "
+                    + std::to_string(i));
+            }
+            continue;
+        }
+        if (!std::isfinite(actual_value)) {
+            throw std::runtime_error(
+                case_name + ": unexpected non-finite result at index "
+                + std::to_string(i));
+        }
+
+        const float absolute_error = std::fabs(actual_value - expected_value);
+        const float relative_error =
+            absolute_error / std::max(std::fabs(expected_value), 1.0e-12f);
+        max_absolute_error = std::max(max_absolute_error, absolute_error);
+        max_relative_error = std::max(max_relative_error, relative_error);
+        if (absolute_error > atol + rtol * std::fabs(expected_value)) {
+            std::ostringstream message;
+            message << case_name << ": mismatch at index " << i
+                    << ", actual=" << actual_value
+                    << ", expected=" << expected_value
+                    << ", abs_error=" << absolute_error
+                    << ", atol=" << atol << ", rtol=" << rtol;
+            throw std::runtime_error(message.str());
+        }
+    }
+
+    std::cout << "NATIVE_KERNEL_CASE_PASSED"
+              << " name=" << case_name
+              << " values=" << actual.size()
+              << " max_abs_error=" << max_absolute_error
+              << " max_rel_error=" << max_relative_error
+              << std::endl;
+}
+
+void runDivF32Contiguous(
+    const std::string &name,
+    const std::vector<size_t> &shape) {
+    const size_t count = elementCount(shape);
+    std::vector<float> lhs(count);
+    std::vector<float> rhs(count);
+    std::vector<float> expected(count);
+    std::vector<float> actual(count);
+    for (size_t i = 0; i < count; ++i) {
+        lhs[i] = lhsValue(i);
+        rhs[i] = rhsValue(i);
+        expected[i] = lhs[i] / rhs[i];
+    }
+
+    DeviceBuffer<float> device_lhs(count);
+    DeviceBuffer<float> device_rhs(count);
+    DeviceBuffer<float> device_output(count);
+    CHECK_CUDA(mcMemcpy(
+        device_lhs.data(), lhs.data(), device_lhs.bytes(), mcMemcpyHostToDevice));
+    CHECK_CUDA(mcMemcpy(
+        device_rhs.data(), rhs.data(), device_rhs.bytes(), mcMemcpyHostToDevice));
+    divF32Kernel<<<(count + kThreads - 1) / kThreads, kThreads>>>(
+        device_output.data(), device_lhs.data(), device_rhs.data(), count);
+    CHECK_CUDA(mcGetLastError());
+    CHECK_CUDA(mcDeviceSynchronize());
+    CHECK_CUDA(mcMemcpy(
+        actual.data(), device_output.data(), device_output.bytes(), mcMemcpyDeviceToHost));
+
+    std::cout << "NATIVE_DIV_INPUT"
+              << " name=" << name
+              << " dtype=f32"
+              << " shape=" << shapeString(shape)
+              << " layout=contiguous" << std::endl;
+    requireClose(name, actual, expected, 1.0e-6f, 1.0e-6f);
+}
+
+void runDivF16Contiguous(
+    const std::string &name,
+    const std::vector<size_t> &shape) {
+    const size_t count = elementCount(shape);
+    std::vector<half> lhs(count);
+    std::vector<half> rhs(count);
+    std::vector<half> actual_half(count);
+    std::vector<float> expected(count);
+    std::vector<float> actual(count);
+    for (size_t i = 0; i < count; ++i) {
+        lhs[i] = __float2half(lhsValue(i));
+        rhs[i] = __float2half(rhsValue(i));
+        expected[i] = __half2float(
+            __float2half(__half2float(lhs[i]) / __half2float(rhs[i])));
+    }
+
+    DeviceBuffer<half> device_lhs(count);
+    DeviceBuffer<half> device_rhs(count);
+    DeviceBuffer<half> device_output(count);
+    CHECK_CUDA(mcMemcpy(
+        device_lhs.data(), lhs.data(), device_lhs.bytes(), mcMemcpyHostToDevice));
+    CHECK_CUDA(mcMemcpy(
+        device_rhs.data(), rhs.data(), device_rhs.bytes(), mcMemcpyHostToDevice));
+    divF16Kernel<<<(count + kThreads - 1) / kThreads, kThreads>>>(
+        device_output.data(), device_lhs.data(), device_rhs.data(), count);
+    CHECK_CUDA(mcGetLastError());
+    CHECK_CUDA(mcDeviceSynchronize());
+    CHECK_CUDA(mcMemcpy(
+        actual_half.data(),
+        device_output.data(),
+        device_output.bytes(),
+        mcMemcpyDeviceToHost));
+    for (size_t i = 0; i < count; ++i) {
+        actual[i] = __half2float(actual_half[i]);
+    }
+
+    std::cout << "NATIVE_DIV_INPUT"
+              << " name=" << name
+              << " dtype=f16"
+              << " shape=" << shapeString(shape)
+              << " layout=contiguous" << std::endl;
+    requireClose(name, actual, expected, 0.0f, 0.0f);
+}
+
+void runDivF32Strided() {
+    constexpr size_t rows = 3;
+    constexpr size_t columns = 5;
+    constexpr size_t lhs_stride = 7;
+    constexpr size_t rhs_stride = 9;
+    std::vector<float> lhs(rows * lhs_stride, -999.0f);
+    std::vector<float> rhs(rows * rhs_stride, -777.0f);
+    std::vector<float> expected(rows * columns);
+    std::vector<float> actual(rows * columns);
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t column = 0; column < columns; ++column) {
+            const size_t logical_index = row * columns + column;
+            lhs[row * lhs_stride + column] = lhsValue(logical_index);
+            rhs[row * rhs_stride + column] = rhsValue(logical_index);
+            expected[logical_index] =
+                lhs[row * lhs_stride + column] / rhs[row * rhs_stride + column];
+        }
+    }
+
+    DeviceBuffer<float> device_lhs(lhs.size());
+    DeviceBuffer<float> device_rhs(rhs.size());
+    DeviceBuffer<float> device_output(expected.size());
+    CHECK_CUDA(mcMemcpy(
+        device_lhs.data(), lhs.data(), device_lhs.bytes(), mcMemcpyHostToDevice));
+    CHECK_CUDA(mcMemcpy(
+        device_rhs.data(), rhs.data(), device_rhs.bytes(), mcMemcpyHostToDevice));
+    divStridedF32Kernel<<<1, kThreads>>>(
+        device_output.data(),
+        device_lhs.data(),
+        device_rhs.data(),
+        rows,
+        columns,
+        lhs_stride,
+        rhs_stride);
+    CHECK_CUDA(mcGetLastError());
+    CHECK_CUDA(mcDeviceSynchronize());
+    CHECK_CUDA(mcMemcpy(
+        actual.data(), device_output.data(), device_output.bytes(), mcMemcpyDeviceToHost));
+
+    std::cout << "NATIVE_DIV_INPUT"
+              << " name=div_f32_strided_3x5"
+              << " dtype=f32 shape=[3,5]"
+              << " lhs_stride=" << lhs_stride
+              << " rhs_stride=" << rhs_stride << std::endl;
+    requireClose(
+        "div_f32_strided_3x5", actual, expected, 1.0e-6f, 1.0e-6f);
+}
+
+void runDivSpecialValues() {
+    const std::vector<float> lhs = {
+        1.0f, -1.0f, 0.0f, 0.0f,
+        std::numeric_limits<float>::infinity(), 2.0f,
+    };
+    const std::vector<float> rhs = {
+        0.0f, 0.0f, 0.0f, -0.0f,
+        std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::infinity(),
+    };
+    std::vector<float> expected(lhs.size());
+    std::vector<float> actual(lhs.size());
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        expected[i] = lhs[i] / rhs[i];
+    }
+
+    DeviceBuffer<float> device_lhs(lhs.size());
+    DeviceBuffer<float> device_rhs(rhs.size());
+    DeviceBuffer<float> device_output(lhs.size());
+    CHECK_CUDA(mcMemcpy(
+        device_lhs.data(), lhs.data(), device_lhs.bytes(), mcMemcpyHostToDevice));
+    CHECK_CUDA(mcMemcpy(
+        device_rhs.data(), rhs.data(), device_rhs.bytes(), mcMemcpyHostToDevice));
+    divF32Kernel<<<1, kThreads>>>(
+        device_output.data(), device_lhs.data(), device_rhs.data(), lhs.size());
+    CHECK_CUDA(mcGetLastError());
+    CHECK_CUDA(mcDeviceSynchronize());
+    CHECK_CUDA(mcMemcpy(
+        actual.data(), device_output.data(), device_output.bytes(), mcMemcpyDeviceToHost));
+
+    std::cout << "NATIVE_DIV_INPUT"
+              << " name=div_f32_ieee_special"
+              << " dtype=f32 shape=[6]"
+              << " includes_zero_inf_nan=true" << std::endl;
+    requireClose("div_f32_ieee_special", actual, expected, 0.0f, 0.0f);
+}
+
+void runDivCases() {
+    runDivF32Contiguous("div_f32_7x13", {7, 13});
+    runDivF32Contiguous("div_f32_2x17x33", {2, 17, 33});
+    runDivF16Contiguous("div_f16_3x5x17", {3, 5, 17});
+    runDivF32Strided();
+    runDivSpecialValues();
+    std::cout << "NATIVE_DIV_MACA_PROBE_PASSED cases=5" << std::endl;
+}
+
+template <typename T>
+std::vector<float> copyReductionInputToFloat(const std::vector<T> &input);
+
+template <>
+std::vector<float> copyReductionInputToFloat<float>(
+    const std::vector<float> &input) {
+    return input;
+}
+
+template <>
+std::vector<float> copyReductionInputToFloat<half>(
+    const std::vector<half> &input) {
+    std::vector<float> result(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        result[i] = __half2float(input[i]);
+    }
+    return result;
+}
+
+template <typename T>
+void runReductionCase(
+    const std::string &name,
+    const std::string &dtype,
+    const std::vector<size_t> &shape,
+    size_t outer_size,
+    size_t reduce_size,
+    size_t inner_size,
+    bool calculate_mean,
+    bool keepdim,
+    float atol,
+    float rtol) {
+    const size_t input_count = outer_size * reduce_size * inner_size;
+    if (input_count != elementCount(shape) || reduce_size == 0) {
+        throw std::runtime_error(name + ": invalid reduction decomposition");
+    }
+
+    std::vector<T> input(input_count);
+    for (size_t i = 0; i < input_count; ++i) {
+        if constexpr (std::is_same<T, half>::value) {
+            input[i] = __float2half(reduceValue(i));
+        } else {
+            input[i] = reduceValue(i);
+        }
+    }
+    const std::vector<float> reference_input =
+        copyReductionInputToFloat(input);
+    std::vector<float> expected(outer_size * inner_size);
+    std::vector<float> actual(expected.size());
+    for (size_t outer = 0; outer < outer_size; ++outer) {
+        for (size_t inner = 0; inner < inner_size; ++inner) {
+            float value = 0.0f;
+            for (size_t reduction = 0; reduction < reduce_size; ++reduction) {
+                value += reference_input[
+                    (outer * reduce_size + reduction) * inner_size + inner];
+            }
+            if (calculate_mean) {
+                value /= static_cast<float>(reduce_size);
+            }
+            expected[outer * inner_size + inner] = value;
+        }
+    }
+
+    DeviceBuffer<T> device_input(input_count);
+    DeviceBuffer<float> device_output(expected.size());
+    CHECK_CUDA(mcMemcpy(
+        device_input.data(), input.data(), device_input.bytes(), mcMemcpyHostToDevice));
+    reduceKernel<T><<<expected.size(), kThreads>>>(
+        device_output.data(),
+        device_input.data(),
+        outer_size,
+        reduce_size,
+        inner_size,
+        calculate_mean);
+    CHECK_CUDA(mcGetLastError());
+    CHECK_CUDA(mcDeviceSynchronize());
+    CHECK_CUDA(mcMemcpy(
+        actual.data(), device_output.data(), device_output.bytes(), mcMemcpyDeviceToHost));
+
+    std::cout << "NATIVE_REDUCE_INPUT"
+              << " name=" << name
+              << " op=" << (calculate_mean ? "mean" : "sum")
+              << " dtype=" << dtype
+              << " shape=" << shapeString(shape)
+              << " outer=" << outer_size
+              << " reduce=" << reduce_size
+              << " inner=" << inner_size
+              << " keepdim=" << (keepdim ? "true" : "false")
+              << std::endl;
+    requireClose(name, actual, expected, atol, rtol);
+}
+
+void runReduceCases() {
+    runReductionCase<float>(
+        "sum_f32_axis1_2x17x33",
+        "f32", {2, 17, 33}, 2, 17, 33, false, false, 1.0e-5f, 1.0e-5f);
+    runReductionCase<float>(
+        "mean_f32_axis1_keepdim_2x17x33",
+        "f32", {2, 17, 33}, 2, 17, 33, true, true, 1.0e-6f, 1.0e-5f);
+    runReductionCase<float>(
+        "sum_f32_last_2x1031",
+        "f32", {2, 1031}, 2, 1031, 1, false, false, 2.0e-4f, 1.0e-5f);
+    runReductionCase<half>(
+        "mean_f16_last_3x5x17",
+        "f16", {3, 5, 17}, 15, 17, 1, true, false, 2.0e-4f, 2.0e-4f);
+    runReductionCase<float>(
+        "sum_f32_axes1_2_keepdim_2x3x5x7",
+        "f32", {2, 3, 5, 7}, 2, 15, 7, false, true, 1.0e-5f, 1.0e-5f);
+    runReductionCase<float>(
+        "mean_f32_axis1_length1_2x1x7",
+        "f32", {2, 1, 7}, 2, 1, 7, true, false, 0.0f, 0.0f);
+    std::cout << "NATIVE_REDUCE_MACA_PROBE_PASSED cases=6" << std::endl;
+}
+
+enum class ProbeMode {
+    All,
+    Div,
+    Reduce,
+};
+
+ProbeMode parseMode(int argc, char **argv) {
+    ProbeMode mode = ProbeMode::All;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument(argv[i]);
+        if (argument == "--all") {
+            mode = ProbeMode::All;
+        } else if (argument == "--div") {
+            mode = ProbeMode::Div;
+        } else if (argument == "--reduce") {
+            mode = ProbeMode::Reduce;
+        } else {
+            throw std::runtime_error("unknown argument: " + argument);
+        }
+    }
+    return mode;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        const ProbeMode mode = parseMode(argc, argv);
+        CHECK_CUDA(mcSetDevice(0));
+        mcDeviceProp_t properties{};
+        CHECK_CUDA(mcGetDeviceProperties(&properties, 0));
+        if (properties.maxThreadsPerBlock < kThreads) {
+            throw std::runtime_error(
+                "selected device supports fewer than 256 threads per block");
+        }
+        std::cout << "NATIVE_MACA_DEVICE"
+                  << " name=" << properties.name
+                  << " max_threads_per_block=" << properties.maxThreadsPerBlock
+                  << " multiprocessors=" << properties.multiProcessorCount
+                  << std::endl;
+
+        if (mode == ProbeMode::All || mode == ProbeMode::Div) {
+            runDivCases();
+        }
+        if (mode == ProbeMode::All || mode == ProbeMode::Reduce) {
+            runReduceCases();
+        }
+        std::cout << "NATIVE_TENSOR_KERNEL_PROBE_PASSED" << std::endl;
+        return EXIT_SUCCESS;
+    } catch (const std::exception &error) {
+        std::cerr << "NATIVE_TENSOR_KERNEL_PROBE_FAILED: "
+                  << error.what() << std::endl;
+        return EXIT_FAILURE;
+    }
+}

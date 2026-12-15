@@ -1,0 +1,302 @@
+#include "../../../devices/metax/metax_common.h"
+#include "../../../devices/metax/metax_kernel_common.h"
+#include "reduce_metax.h"
+
+#include <algorithm>
+
+
+namespace {
+
+constexpr unsigned int REDUCE_BLOCK_SIZE = 256;
+
+template <typename T>
+__device__ __forceinline__ float reduceToFloat(T value);
+
+template <>
+__device__ __forceinline__ float reduceToFloat<float>(float value) {
+    return value;
+}
+
+template <>
+__device__ __forceinline__ float reduceToFloat<half>(half value) {
+    return __half2float(value);
+}
+
+template <typename T>
+__device__ __forceinline__ T reduceFromFloat(float value);
+
+template <>
+__device__ __forceinline__ float reduceFromFloat<float>(float value) {
+    return value;
+}
+
+template <>
+__device__ __forceinline__ half reduceFromFloat<half>(float value) {
+    return __float2half(value);
+}
+
+template <typename T>
+INFINIOP_METAX_KERNEL reduceKernel(
+    T *output,
+    const T *input,
+    size_t output_size,
+    size_t reduction_size,
+    size_t input_ndim,
+    size_t output_ndim,
+    bool keepdim,
+    bool calculate_mean,
+    const size_t *input_shape,
+    const ptrdiff_t *input_strides,
+    const size_t *output_shape,
+    const ptrdiff_t *output_strides,
+    const uint8_t *axes_mask) {
+    __shared__ float partials[REDUCE_BLOCK_SIZE];
+
+    for (size_t output_index = blockIdx.x;
+         output_index < output_size;
+         output_index += gridDim.x) {
+        size_t output_remaining = output_index;
+        size_t output_offset = 0;
+        for (ptrdiff_t dimension =
+                 static_cast<ptrdiff_t>(output_ndim) - 1;
+             dimension >= 0;
+             --dimension) {
+            const size_t d = static_cast<size_t>(dimension);
+            const size_t coordinate =
+                output_remaining % output_shape[d];
+            output_remaining /= output_shape[d];
+            output_offset += coordinate
+                             * static_cast<size_t>(output_strides[d]);
+        }
+
+        output_remaining = output_index;
+        size_t input_base = 0;
+        if (keepdim) {
+            for (ptrdiff_t dimension =
+                     static_cast<ptrdiff_t>(input_ndim) - 1;
+                 dimension >= 0;
+                 --dimension) {
+                const size_t d = static_cast<size_t>(dimension);
+                const size_t coordinate =
+                    output_remaining % output_shape[d];
+                output_remaining /= output_shape[d];
+                if (!axes_mask[d]) {
+                    input_base += coordinate
+                                  * static_cast<size_t>(input_strides[d]);
+                }
+            }
+        } else {
+            size_t output_dimension = output_ndim;
+            for (ptrdiff_t dimension =
+                     static_cast<ptrdiff_t>(input_ndim) - 1;
+                 dimension >= 0;
+                 --dimension) {
+                const size_t d = static_cast<size_t>(dimension);
+                if (!axes_mask[d]) {
+                    --output_dimension;
+                    const size_t coordinate =
+                        output_remaining % output_shape[output_dimension];
+                    output_remaining /= output_shape[output_dimension];
+                    input_base += coordinate
+                                  * static_cast<size_t>(input_strides[d]);
+                }
+            }
+        }
+
+        float partial = 0.0f;
+        for (size_t reduction_index = threadIdx.x;
+             reduction_index < reduction_size;
+             reduction_index += blockDim.x) {
+            size_t remaining = reduction_index;
+            size_t reduction_offset = 0;
+            for (ptrdiff_t dimension =
+                     static_cast<ptrdiff_t>(input_ndim) - 1;
+                 dimension >= 0;
+                 --dimension) {
+                const size_t d = static_cast<size_t>(dimension);
+                if (axes_mask[d]) {
+                    const size_t coordinate =
+                        remaining % input_shape[d];
+                    remaining /= input_shape[d];
+                    reduction_offset += coordinate
+                                        * static_cast<size_t>(
+                                            input_strides[d]);
+                }
+            }
+            partial += reduceToFloat(input[input_base + reduction_offset]);
+        }
+
+        partials[threadIdx.x] = partial;
+        __syncthreads();
+        for (unsigned int stride = blockDim.x / 2;
+             stride > 0;
+             stride >>= 1) {
+            if (threadIdx.x < stride) {
+                partials[threadIdx.x] += partials[threadIdx.x + stride];
+            }
+            __syncthreads();
+        }
+
+        if (threadIdx.x == 0) {
+            float value = partials[0];
+            if (calculate_mean) {
+                value /= static_cast<float>(reduction_size);
+            }
+            output[output_offset] = reduceFromFloat<T>(value);
+        }
+        __syncthreads();
+    }
+}
+
+} // namespace
+
+namespace op::reduce::metax {
+
+struct Descriptor::Opaque {
+    std::shared_ptr<device::metax::Handle::Internal> internal;
+};
+
+Descriptor::~Descriptor() {
+    delete _opaque;
+}
+
+infiniStatus_t Descriptor::create(
+    infiniopHandle_t handle,
+    Descriptor **desc_ptr,
+    infiniopTensorDescriptor_t output_desc,
+    infiniopTensorDescriptor_t input_desc,
+    const int *axes,
+    size_t axis_count,
+    int keepdim,
+    infiniopReduceOperation_t operation) {
+    auto info = ReduceInfo::create(
+        output_desc,
+        input_desc,
+        axes,
+        axis_count,
+        keepdim,
+        operation);
+    CHECK_RESULT(info);
+    const size_t workspace_size = info->workspaceSize();
+    *desc_ptr = new Descriptor(
+        new Opaque{
+            reinterpret_cast<device::metax::Handle *>(handle)->internal()},
+        info.take(),
+        workspace_size,
+        handle->device,
+        handle->device_id);
+    return INFINI_STATUS_SUCCESS;
+}
+
+template <typename T>
+infiniStatus_t launch(
+    const ReduceInfo &info,
+    device::metax::Handle::Internal &internal,
+    void *workspace,
+    T *output,
+    const T *input,
+    hcStream_t stream) {
+    auto *cursor = reinterpret_cast<uint8_t *>(workspace);
+    auto *input_shape_device = reinterpret_cast<size_t *>(cursor);
+    cursor += info.input_ndim * sizeof(size_t);
+    auto *input_strides_device =
+        reinterpret_cast<ptrdiff_t *>(cursor);
+    cursor += info.input_ndim * sizeof(ptrdiff_t);
+    auto *output_shape_device = reinterpret_cast<size_t *>(cursor);
+    cursor += info.output_ndim * sizeof(size_t);
+    auto *output_strides_device =
+        reinterpret_cast<ptrdiff_t *>(cursor);
+    cursor += info.output_ndim * sizeof(ptrdiff_t);
+    auto *axes_mask_device = cursor;
+
+    CHECK_METAX(hcMemcpyAsync(
+        input_shape_device,
+        info.input_shape.data(),
+        info.input_ndim * sizeof(size_t),
+        hcMemcpyHostToDevice,
+        stream));
+    CHECK_METAX(hcMemcpyAsync(
+        input_strides_device,
+        info.input_strides.data(),
+        info.input_ndim * sizeof(ptrdiff_t),
+        hcMemcpyHostToDevice,
+        stream));
+    if (info.output_ndim > 0) {
+        CHECK_METAX(hcMemcpyAsync(
+            output_shape_device,
+            info.output_shape.data(),
+            info.output_ndim * sizeof(size_t),
+            hcMemcpyHostToDevice,
+            stream));
+        CHECK_METAX(hcMemcpyAsync(
+            output_strides_device,
+            info.output_strides.data(),
+            info.output_ndim * sizeof(ptrdiff_t),
+            hcMemcpyHostToDevice,
+            stream));
+    }
+    CHECK_METAX(hcMemcpyAsync(
+        axes_mask_device,
+        info.axes_mask.data(),
+        info.input_ndim * sizeof(uint8_t),
+        hcMemcpyHostToDevice,
+        stream));
+
+    if (static_cast<unsigned int>(internal.maxThreadsPerBlock())
+        < REDUCE_BLOCK_SIZE) {
+        return INFINI_STATUS_DEVICE_ARCHITECTURE_NOT_SUPPORTED;
+    }
+    const size_t grid_size = std::min(
+        info.output_size,
+        static_cast<size_t>(internal.gridSizeX()));
+    reduceKernel<T><<<grid_size, REDUCE_BLOCK_SIZE, 0, stream>>>(
+        output,
+        input,
+        info.output_size,
+        info.reduction_size,
+        info.input_ndim,
+        info.output_ndim,
+        info.keepdim,
+        info.operation == INFINIOP_REDUCE_MEAN,
+        input_shape_device,
+        input_strides_device,
+        output_shape_device,
+        output_strides_device,
+        axes_mask_device);
+    CHECK_METAX(hcGetLastError());
+    return INFINI_STATUS_SUCCESS;
+}
+
+infiniStatus_t Descriptor::calculate(
+    void *workspace,
+    size_t workspace_size,
+    void *output,
+    const void *input,
+    void *stream_pointer) const {
+    if (workspace_size < _workspace_size) {
+        return INFINI_STATUS_INSUFFICIENT_WORKSPACE;
+    }
+    auto stream = reinterpret_cast<hcStream_t>(stream_pointer);
+    switch (_info.dtype) {
+    case INFINI_DTYPE_F16:
+        return launch(
+            _info,
+            *_opaque->internal,
+            workspace,
+            reinterpret_cast<half *>(output),
+            reinterpret_cast<const half *>(input),
+            stream);
+    case INFINI_DTYPE_F32:
+        return launch(
+            _info,
+            *_opaque->internal,
+            workspace,
+            reinterpret_cast<float *>(output),
+            reinterpret_cast<const float *>(input),
+            stream);
+    default:
+        return INFINI_STATUS_BAD_TENSOR_DTYPE;
+    }
+}
+
+} // namespace op::reduce::metax

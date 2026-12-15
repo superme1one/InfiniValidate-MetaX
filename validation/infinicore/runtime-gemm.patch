@@ -1,0 +1,44 @@
+--- a/src/infinirt/metax/infinirt_metax.cc
++++ b/src/infinirt/metax/infinirt_metax.cc
+@@ -80,7 +80,18 @@
+ }
+
+ infiniStatus_t eventQuery(infinirtEvent_t event, infinirtEventStatus_t *status_ptr) {
+-    CHECK_MACART(hcEventQuery((hcEvent_t)event));
++    const auto query = hcEventQuery((hcEvent_t)event);
++    if (query == hcSuccess) {
++        *status_ptr = INFINIRT_EVENT_COMPLETE;
++#ifdef ENABLE_METAX_MC_API
++    } else if (query == mcErrorNotReady) {
++#else
++    } else if (query == hcErrorNotReady) {
++#endif
++        *status_ptr = INFINIRT_EVENT_NOT_READY;
++    } else {
++        CHECK_MACART(query);
++    }
+     return INFINI_STATUS_SUCCESS;
+ }
+
+--- a/src/infiniop/ops/gemm/metax/gemm_metax.cc
++++ b/src/infiniop/ops/gemm/metax/gemm_metax.cc
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <cstring>
+ #include "gemm_metax.h"
+ #include "../../../devices/metax/metax_common.h"
+ #include "../../../devices/metax/metax_handle.h"
+@@ -57,7 +59,12 @@
+         break;
+     case INFINI_DTYPE_F32:
+         a_type = b_type = c_type = HPCC_R_32F;
+-        compute_type = HCBLAS_COMPUTE_32F_FAST_TF32;
++        // FP32 validation defaults to strict accumulation. Explicit TF32 remains
++        // available for controlled precision/performance comparisons.
++        compute_type = (std::getenv("INFINICORE_METAX_GEMM_PRECISION") != nullptr
++                        && std::strcmp(std::getenv("INFINICORE_METAX_GEMM_PRECISION"), "tf32") == 0)
++                           ? HCBLAS_COMPUTE_32F_FAST_TF32
++                           : HCBLAS_COMPUTE_32F;
+         break;
+
+     default:

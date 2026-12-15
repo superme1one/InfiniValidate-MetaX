@@ -1,0 +1,67 @@
+--- a/include/cuda/cuda_utility.h
++++ b/include/cuda/cuda_utility.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cuda_bf16.h>
+ #include "core/tensor.h"
+ #include "cuda/cuda_common.h"
+
+--- a/src/cuda/cuda_runtime.cc
++++ b/src/cuda/cuda_runtime.cc
+@@ -132,6 +132,7 @@
+ void CudaRuntimeObj::bindLibraryHandlesToStream() const {
+     checkCudnnError(cudnnSetStream(cudnn, stream));
+     checkCublasStatus(cublasSetStream(cublas, stream), "cublasSetStream");
++    checkCublasStatus(cublasSetMathMode(cublas, CUBLAS_PEDANTIC_MATH), "cublasSetMathMode FP32");
+ }
+
+ void CudaRuntimeObj::ensureExecutionStream() const {
+--- a/src/kernels/cuda/conv.cc
++++ b/src/kernels/cuda/conv.cc
+@@ -97,6 +97,7 @@
+         checkCudnnError(cudnnSetConvolution2dDescriptor(
+             convDesc, ph, pw, sh, sw, dh, dw, MODES[record->mode],
+             cudnnDataType));
++        checkCudnnError(cudnnSetConvolutionMathType(convDesc, CUDNN_FMA_MATH));
+         if (g > 1) {
+             checkCudnnError(cudnnSetConvolutionGroupCount(convDesc, g));
+         }
+@@ -148,6 +149,19 @@
+                      convDesc, actDesc, outDesc] =
+             createCuDNNDescriptor(op, record);
+         size_t wsSize = record->workspaceSize;
++#ifdef INFINI_METAX
++        cudnnConvolutionFwdAlgoPerf_t candidates[8]; int returned=0;
++        checkCudnnError(cudnnGetConvolutionForwardAlgorithm_v7(context->cudnnHandle(),
++            inDesc,knDesc,convDesc,outDesc,8,&returned,candidates));
++        bool selected=false;
++        for(int i=0;i<returned;++i) {
++            if(candidates[i].status==CUDNN_STATUS_SUCCESS && candidates[i].memory<=context->getWorkspaceSize()) {
++                record->algo=static_cast<int>(candidates[i].algo);
++                wsSize=candidates[i].memory;selected=true;break;
++            }
++        }
++        IT_ASSERT(selected,"MACA has no supported convolution algorithm within workspace");
++#endif
+         CudaPtr wsData = context->getWorkspace(wsSize);
+         float alpha = 1.f, beta = 0.f;
+
+@@ -156,6 +170,7 @@
+                                        ALGOS[record->algo], wsData, wsSize,
+                                        &beta, outDesc, outData);
+         if (stat != CUDNN_STATUS_SUCCESS) {
++            std::cerr << "Convolution failure: " << cudnnGetErrorString(stat) << " " << op->toString() << std::endl;
+             return false;
+         }
+         checkCudnnError(cudnnDestroyTensorDescriptor(outDesc));
+--- a/src/kernels/cuda/expand.cu
++++ b/src/kernels/cuda/expand.cu
+@@ -42,7 +42,7 @@
+ template <class T>
+ static __global__ void _expandRowKernel(void *__restrict__ dst,
+                                         void const *__restrict__ src) {
+-    auto da = gridDim.x, db = blockDim.y, dx = blockDim.x, n = blockIdx.y,
++    unsigned int da = gridDim.x, db = blockDim.y, dx = blockDim.x, n = blockIdx.y,
+          a = blockIdx.x, b = threadIdx.y, x = threadIdx.x;
+     auto i = ((n * da + a) * db + b) * dx + x, j = (a * db + b) * dx + x;
+     reinterpret_cast<T *>(dst)[i] = reinterpret_cast<T const *>(src)[j];

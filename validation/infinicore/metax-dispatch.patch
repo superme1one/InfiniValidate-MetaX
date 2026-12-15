@@ -1,0 +1,98 @@
+--- a/src/infiniop/ops/div/operator.cc
++++ b/src/infiniop/ops/div/operator.cc
+@@ -1,3 +1,6 @@
++#ifdef ENABLE_METAX_API
++#include "metax/div_metax.h"
++#endif
+ #include "../../handle.h"
+ #include "../../operator.h"
+ #include "infiniop/ops/div.h"
+@@ -27,6 +30,9 @@
+ #ifdef ENABLE_CPU_API
+         CREATE(INFINI_DEVICE_CPU, cpu);
+ #endif
++#ifdef ENABLE_METAX_API
++        CREATE(INFINI_DEVICE_METAX, metax);
++#endif
+ #ifdef ENABLE_NVIDIA_API
+         CREATE(INFINI_DEVICE_NVIDIA, nvidia);
+ #endif
+@@ -54,6 +60,9 @@
+     switch (desc->device_type) {
+ #ifdef ENABLE_CPU_API
+         GET(INFINI_DEVICE_CPU, cpu);
++#endif
++#ifdef ENABLE_METAX_API
++        GET(INFINI_DEVICE_METAX, metax);
+ #endif
+ #ifdef ENABLE_NVIDIA_API
+         GET(INFINI_DEVICE_NVIDIA, nvidia);
+@@ -88,6 +97,9 @@
+ #ifdef ENABLE_CPU_API
+         CALCULATE(INFINI_DEVICE_CPU, cpu);
+ #endif
++#ifdef ENABLE_METAX_API
++        CALCULATE(INFINI_DEVICE_METAX, metax);
++#endif
+ #ifdef ENABLE_NVIDIA_API
+         CALCULATE(INFINI_DEVICE_NVIDIA, nvidia);
+ #endif
+@@ -115,6 +127,9 @@
+ #ifdef ENABLE_CPU_API
+         DESTROY(INFINI_DEVICE_CPU, cpu);
+ #endif
++#ifdef ENABLE_METAX_API
++        DESTROY(INFINI_DEVICE_METAX, metax);
++#endif
+ #ifdef ENABLE_NVIDIA_API
+         DESTROY(INFINI_DEVICE_NVIDIA, nvidia);
+ #endif
+--- a/src/infiniop/ops/reduce/operator.cc
++++ b/src/infiniop/ops/reduce/operator.cc
+@@ -1,3 +1,6 @@
++#ifdef ENABLE_METAX_API
++#include "metax/reduce_metax.h"
++#endif
+ #include "../../handle.h"
+ #include "../../operator.h"
+ #include "infiniop/ops/reduce.h"
+@@ -30,6 +33,9 @@
+ #ifdef ENABLE_CPU_API
+         CREATE(INFINI_DEVICE_CPU, cpu);
+ #endif
++#ifdef ENABLE_METAX_API
++        CREATE(INFINI_DEVICE_METAX, metax);
++#endif
+ #ifdef ENABLE_NVIDIA_API
+         CREATE(INFINI_DEVICE_NVIDIA, nvidia);
+ #endif
+@@ -57,6 +63,9 @@
+     switch (desc->device_type) {
+ #ifdef ENABLE_CPU_API
+         GET(INFINI_DEVICE_CPU, cpu);
++#endif
++#ifdef ENABLE_METAX_API
++        GET(INFINI_DEVICE_METAX, metax);
+ #endif
+ #ifdef ENABLE_NVIDIA_API
+         GET(INFINI_DEVICE_NVIDIA, nvidia);
+@@ -90,6 +99,9 @@
+ #ifdef ENABLE_CPU_API
+         CALCULATE(INFINI_DEVICE_CPU, cpu);
+ #endif
++#ifdef ENABLE_METAX_API
++        CALCULATE(INFINI_DEVICE_METAX, metax);
++#endif
+ #ifdef ENABLE_NVIDIA_API
+         CALCULATE(INFINI_DEVICE_NVIDIA, nvidia);
+ #endif
+@@ -117,6 +129,9 @@
+ #ifdef ENABLE_CPU_API
+         DESTROY(INFINI_DEVICE_CPU, cpu);
+ #endif
++#ifdef ENABLE_METAX_API
++        DESTROY(INFINI_DEVICE_METAX, metax);
++#endif
+ #ifdef ENABLE_NVIDIA_API
+         DESTROY(INFINI_DEVICE_NVIDIA, nvidia);
+ #endif
