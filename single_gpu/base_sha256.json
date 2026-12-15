@@ -1,0 +1,9 @@
+{
+  "InfiniCore/src/infiniop/ops/causal_softmax/metax/causal_softmax_metax.maca": "07d1938a4fcc0e81d91518aaa10012ce9b29cbba760322cb924f5de43f7881fa",
+  "InfiniCore/src/infiniop/ops/rope/metax/rope_metax.maca": "5a069022de3cde6f7477294f939b0d444aa63e915f34a1dd9964dff0d107618b",
+  "InfiniCore/src/infiniop/ops/swiglu/metax/swiglu_metax_cuda.maca": "fcb47d3d5a5f5de9a0109cf19f3b5dcfa2d270d6154a755ce8e2908af52b101c",
+  "InfiniLM/csrc/cache/kv_cache.cpp": "a5d6b03137dd5793751bcda67e43e002ea854930a449883e076f62bc1b6ab90c",
+  "InfiniLM/csrc/engine/infer_engine.cpp": "ff8e98e8ba47be76e166d907236029d4aba554bb54fa14946be6a944e70607ea",
+  "InfiniLM/csrc/layers/quantization/none_quantization.cpp": "4692bb718c511baa5c560e03364663641e8adbb7eb12d594d397b8e23f4f8fa1",
+  "InfiniLM/csrc/models/llama/llama_for_causal_lm.cpp": "12ac80c55f5c3736ca72a96daf25a21ac403c1d54d9b9e53728a6d3ed612af79"
+}

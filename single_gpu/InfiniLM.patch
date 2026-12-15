@@ -1,0 +1,217 @@
+diff --git a/csrc/engine/infer_engine.cpp b/csrc/engine/infer_engine.cpp
+--- a/csrc/engine/infer_engine.cpp
++++ b/csrc/engine/infer_engine.cpp
+@@ -1,3 +1,4 @@
++#include "host_lengths.hpp"
+ #include "infer_engine.hpp"
+ #include "../config/config_factory.hpp"
+ #include "spdlog/spdlog.h"
+@@ -246,9 +247,37 @@
+         infinicore::context::syncStream();
+     }
+ 
++
++    // Private experiment: CPU-owned metadata for non-graph static attention only.
++    // The model input/device tensors above and original H2D synchronization stay intact.
++    // Owning Tensor references live in ForwardContext until the next forward.
++    bool iv_reuse_host = false;
++#if IV_HOST_LENGTHS
++    auto iv_host_i32 = [](const std::optional<infinicore::Tensor> &t, size_t batch) {
++        return t.has_value() && t.value()->device().getType() == infinicore::Device::Type::CPU
++            && t.value()->dtype() == infinicore::DataType::I32
++            && t.value()->shape().size() == 1 && t.value()->numel() == batch
++            && t.value()->is_contiguous();
++    };
++    if (device.getType() == infinicore::Device::Type::METAX
++        && !infinicore::context::isGraphRecording()
++        && infinilm::global_state::get_infinilm_config().attention_backend
++             == infinilm::backends::AttentionBackend::STATIC_ATTN
++        && !block_tables.has_value() && !slot_mapping.has_value()
++        && input_ids.has_value() && input_ids.value()->shape().size() == 2) {
++        const auto b = input_ids.value()->shape()[0];
++        const auto q = input_ids.value()->shape()[1];
++        if (iv_host_i32(past_sequence_lengths,b) && iv_host_i32(total_sequence_lengths,b)) {
++            iv_reuse_host = iv_maca::uniform_lengths(
++                reinterpret_cast<const int32_t *>(past_sequence_lengths.value()->data()),
++                reinterpret_cast<const int32_t *>(total_sequence_lengths.value()->data()),b,q);
++        }
++    }
++#endif
++
+     infinilm::global_state::get_forward_context().attn_metadata = {
+-        input.past_sequence_lengths,
+-        input.total_sequence_lengths,
++        iv_reuse_host ? past_sequence_lengths : input.past_sequence_lengths,
++        iv_reuse_host ? total_sequence_lengths : input.total_sequence_lengths,
+         input.input_offsets,
+         input.cu_seqlens,
+         input.block_tables,
+diff --git a/csrc/cache/kv_cache.cpp b/csrc/cache/kv_cache.cpp
+--- a/csrc/cache/kv_cache.cpp
++++ b/csrc/cache/kv_cache.cpp
+@@ -1,3 +1,10 @@
++#include <atomic>
++#include "zero_policy.hpp"
++#include "zero_api.hpp"
++namespace {std::atomic<unsigned long long> iv_zero_calls{0},iv_zero_bytes{0},iv_zero_fallback{0};}
++extern "C" unsigned long long iv_cache_zero_calls(){return iv_zero_calls.load();}
++extern "C" unsigned long long iv_cache_zero_bytes(){return iv_zero_bytes.load();}
++extern "C" unsigned long long iv_cache_zero_fallback(){return iv_zero_fallback.load();}
+ #include "kv_cache.hpp"
+ 
+ #include "../global_state/global_state.hpp"
+@@ -66,7 +73,10 @@
+          kv_dim},
+         dtype,
+         rank_info.device);
+-    set_zeros(kv_cache);
++    if(iv_zero::eligible(rank_info.device.getType()==infinicore::Device::Type::METAX,kv_cache->is_contiguous(),infinicore::context::isGraphRecording(),kv_cache->nbytes())) {
++        iv_zero::launch(kv_cache->data(),kv_cache->nbytes());++iv_zero_calls;iv_zero_bytes+=kv_cache->nbytes();
++    } else {set_zeros(kv_cache);++iv_zero_fallback;}
++
+ 
+     infinicore::context::syncStream();
+ 
+diff --git a/csrc/layers/quantization/none_quantization.cpp b/csrc/layers/quantization/none_quantization.cpp
+--- a/csrc/layers/quantization/none_quantization.cpp
++++ b/csrc/layers/quantization/none_quantization.cpp
+@@ -1,3 +1,5 @@
++#include <atomic>
++#include "mlp_policy.hpp"
+ #include "none_quantization.hpp"
+ #include "../../global_state/global_state.hpp"
+ #include "infinicore/ops/linear.hpp"
+@@ -5,6 +7,37 @@
+ #include <optional>
+ 
+ namespace infinilm::quantization {
++
++namespace {
++std::atomic<unsigned long long> iv_gate{0},iv_down{0},iv_fallback{0},iv_packed{0};
++// Derived object is allocated and deleted through the original virtual base.
++// Original NoneQuantization ABI/layout is unchanged. Both Tensor owners belong
++// to the layer, not a process-global cache; stream completion precedes release.
++class __attribute__((visibility("hidden"))) MlpLayout final : public NoneQuantization {
++ infinicore::Tensor original_,packed_;
++public:
++ explicit MlpLayout(infinicore::Tensor weight):original_(weight),packed_(weight->permute({1,0})->contiguous()) {
++   infinicore::context::syncStream();++iv_packed;
++ }
++ infinicore::Tensor forward(const ParamsMap& params,const infinicore::Tensor& input,bool bias,float alpha) const override {
++   auto weight=params.at("weight");
++   bool valid=!bias && alpha==1.0f && !infinicore::context::isGraphRecording()
++      && input->device().getType()==infinicore::Device::Type::METAX && input->dtype()==infinicore::DataType::BF16
++      && weight==original_ && input->ndim()>=2 && input->size(input->ndim()-1)==original_->size(1);
++   int mode=valid ? iv_mlp::select(input->numel()/original_->size(1),original_->size(1),original_->size(0)) : 0;
++   if(mode){
++     auto result=infinicore::op::linear_packed(input->contiguous(),packed_,std::nullopt,alpha);
++     if(mode==1)++iv_gate;else ++iv_down;
++     return result;
++   }
++   ++iv_fallback;return NoneQuantization::forward(params,input,bias,alpha);
++ }
++};
++}
++extern "C" unsigned long long iv_mlp_gate(){return iv_gate.load();}
++extern "C" unsigned long long iv_mlp_down(){return iv_down.load();}
++extern "C" unsigned long long iv_mlp_fallback(){return iv_fallback.load();}
++extern "C" unsigned long long iv_mlp_packed(){return iv_packed.load();}
+ 
+ NoneQuantization::NoneQuantization() : NoneQuantization(nlohmann::json()) {}
+ 
+@@ -108,6 +141,16 @@
+         return nullptr;
+     }
+ 
++
++    if(device.getType()==infinicore::Device::Type::METAX){
++      auto it=params.find("weight");
++      if(it==params.end() || params.count("bias"))return nullptr;
++      auto w=it->second;
++      if(w->ndim()!=2 || w->dtype()!=infinicore::DataType::BF16 || !w->is_contiguous())return nullptr;
++      if(iv_mlp::pack(w->size(1),w->size(0)))return std::make_shared<MlpLayout>(w);
++      return nullptr;
++    }
++
+     auto weight_it = params.find("weight");
+     if (weight_it != params.end()) {
+         // Transpose weight from [OC, IC] to [IC, OC] once.
+diff --git a/csrc/models/llama/llama_for_causal_lm.cpp b/csrc/models/llama/llama_for_causal_lm.cpp
+--- a/csrc/models/llama/llama_for_causal_lm.cpp
++++ b/csrc/models/llama/llama_for_causal_lm.cpp
+@@ -1,4 +1,5 @@
+ #include "llama_for_causal_lm.hpp"
++#include "last_policy.hpp"
+ #include "../models_registry.hpp"
+ 
+ namespace infinilm::models::llama {
+@@ -26,11 +27,68 @@
+ 
+ } // namespace infinilm::models::llama
+ 
++
++namespace infinilm::models::llama {
++class __attribute__((visibility("hidden"))) IVPrivateLastLlama final : public LlamaForCausalLM {
++public:
++ using LlamaForCausalLM::LlamaForCausalLM;
++
++    // Private opt-in; normal/all-position/other shape callers retain the original base.
++    Output forward(const Input &input) const override {
++        using Base = infinilm::models::llama::LlamaForCausalLM;
++        const auto &rank = infinilm::global_state::get_tensor_model_parallel_rank_info();
++        const auto* cfg = dynamic_cast<const infinilm::cache::StaticKVCacheConfig*>(this->get_cache_config());
++        const int32_t* offsets=nullptr;size_t count=0,b=0,s=0;
++        infinicore::Tensor held_host_offsets;
++        if(input.input_ids.has_value() && input.input_ids.value()->ndim()==2) {
++            b=input.input_ids.value()->size(0);s=input.input_ids.value()->size(1);
++        }
++        // to_model_input keeps input_offsets on device. Own and synchronize its
++        // tiny readback only for an otherwise eligible Prefill, never dereference GPU memory.
++        const bool coarse=this->model_config_->template get_or<bool>("iv_static_last_logits",false)
++            && !input.sample_all_positions && !infinicore::context::isGraphRecording()
++            && rank.device.getType()==infinicore::Device::Type::METAX
++            && this->model_config_->get_dtype()==infinicore::DataType::BF16
++            && cfg && cfg->max_batch_size()==b && rank.tp_size==1 && rank.pp_size==1
++            && ((b==4&&s==512)||(b==16&&s==2048))
++            && this->model_config_->template get<size_t>("hidden_size")==3584;
++        if(coarse && input.input_offsets.has_value()) {
++            auto t=input.input_offsets.value();
++            if(t->ndim()==1 && t->numel()==b+1 && t->dtype()==infinicore::DataType::I32 && t->is_contiguous()) {
++                held_host_offsets=t->to(infinicore::Device::cpu());
++                infinicore::context::syncStream();
++                offsets=reinterpret_cast<const int32_t*>(held_host_offsets->data());count=held_host_offsets->numel();
++            }
++        }
++        if(!iv_last::eligible(this->model_config_->template get_or<bool>("iv_static_last_logits",false),
++                input.sample_all_positions,infinicore::context::isGraphRecording(),
++                rank.device.getType()==infinicore::Device::Type::METAX,
++                this->model_config_->get_dtype()==infinicore::DataType::BF16,
++                cfg && cfg->max_batch_size()==b,rank.tp_size,rank.pp_size,b,s,
++                this->model_config_->template get<size_t>("hidden_size"),offsets,count)) {
++            ++iv_last::fallback;return Base::forward(input);
++        }
++        auto hidden_states=this->model_->forward(input);
++        if(!this->lm_head_ || hidden_states->ndim()!=3 || hidden_states->size(0)!=b || hidden_states->size(1)!=s || hidden_states->size(2)!=3584)
++            throw std::runtime_error("private last-logits actual hidden shape differs");
++        auto lm_head_input=hidden_states->narrow({{1,s-1,1}})->contiguous();
++        auto logits=this->lm_head_->forward(lm_head_input);
++        ++iv_last::calls;iv_last::rows+=b*(s-1);
++        return {logits,hidden_states};
++    }
++
++};
++}
++
+ namespace {
+ 
+ INFINILM_REGISTER_CAUSAL_LM_MODEL(
+     llama,
+-    infinilm::models::llama::LlamaForCausalLM,
++    infinilm::models::llama::IVPrivateLastLlama,
+     infinilm::models::llama::create_llama_model_config);
+ 
+ } // namespace
++
++extern "C" uint64_t iv_last_calls(){return iv_last::calls.load();}
++extern "C" uint64_t iv_last_rows(){return iv_last::rows.load();}
++extern "C" uint64_t iv_last_fallback(){return iv_last::fallback.load();}

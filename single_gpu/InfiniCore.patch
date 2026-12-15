@@ -1,0 +1,103 @@
+diff --git a/src/infiniop/ops/rope/metax/rope_metax.maca b/src/infiniop/ops/rope/metax/rope_metax.maca
+--- a/src/infiniop/ops/rope/metax/rope_metax.maca
++++ b/src/infiniop/ops/rope/metax/rope_metax.maca
+@@ -1,3 +1,5 @@
++#include <atomic>
++#include "launch_policy.hpp"
+ #include "../../../devices/metax/metax_common.h"
+ #include "rope_metax.h"
+ 
+@@ -33,6 +35,9 @@
+         x_stride_batch, x_stride_seqlen, x_stride_nhead);
+ }
+ 
++namespace { std::atomic<unsigned long long> iv_rope_selected{0}, iv_rope_original{0}; }
++extern "C" unsigned long long iv_rope_prefill_calls(){return iv_rope_selected.load();}
++extern "C" unsigned long long iv_rope_original_calls(){return iv_rope_original.load();}
+ namespace op::rope::metax {
+ 
+ struct Descriptor::Opaque {
+@@ -85,6 +90,13 @@
+     auto dimz = info.has_batch_dim ? uint32_t(info.batch) : 1;
+ 
+     int nthreads = std::max(int(info.table_dim), block_size);
++    if (iv_rope_prefill64(std::is_same<Tdata,cuda_bfloat16>::value,
++            std::is_same<Tindex,int64_t>::value,
++            info.algo == infiniopRoPEAlgo_t::INFINIOP_ROPE_ALGO_GPT_NEOX,
++            info.has_batch_dim, info.batch, info.nhead, info.seqlen,
++            info.table_dim, block_size)) { nthreads=64; ++iv_rope_selected; }
++    else { ++iv_rope_original; }
++
+     bool is_gpt_j = info.algo == infiniopRoPEAlgo_t::INFINIOP_ROPE_ALGO_GPT_J;
+ 
+     // Calculate position ID stride for batch dimension
+diff --git a/src/infiniop/ops/swiglu/metax/swiglu_metax_cuda.maca b/src/infiniop/ops/swiglu/metax/swiglu_metax_cuda.maca
+--- a/src/infiniop/ops/swiglu/metax/swiglu_metax_cuda.maca
++++ b/src/infiniop/ops/swiglu/metax/swiglu_metax_cuda.maca
+@@ -19,6 +19,8 @@
+                                     a_strides_0, a_strides_1, a_strides_2,
+                                     b_strides_0, b_strides_1, b_strides_2);
+ }
++
++#include "swiglu_rows.cuh"
+ 
+ namespace op::swiglu_cuda::metax {
+ 
+@@ -107,6 +109,12 @@
+             return INFINI_STATUS_BAD_TENSOR_DTYPE;                   \
+     }
+ 
++    if (_info.dtype==INFINI_DTYPE_BF16 && ivSwiGLUEligible(_info,c,a,b)) {
++        ++iv_swiglu_fast;
++        ivSwiGLURows<<<dim3(10,32768,1),256,0,reinterpret_cast<hcStream_t>(stream)>>>(
++            static_cast<cuda_bfloat16*>(c),static_cast<const cuda_bfloat16*>(a),static_cast<const cuda_bfloat16*>(b));
++        return INFINI_STATUS_SUCCESS;
++    }
+     if (_opaque->internal->maxThreadsPerBlock() == METAX_BLOCK_SIZE_1024) {
+         CALCULATE_SWIGLU_CUDA_WITH_BLOCK_SIZE(METAX_BLOCK_SIZE_1024)
+     } else {
+diff --git a/src/infiniop/ops/causal_softmax/metax/causal_softmax_metax.maca b/src/infiniop/ops/causal_softmax/metax/causal_softmax_metax.maca
+--- a/src/infiniop/ops/causal_softmax/metax/causal_softmax_metax.maca
++++ b/src/infiniop/ops/causal_softmax/metax/causal_softmax_metax.maca
+@@ -20,6 +20,13 @@
+     ptrdiff_t x_stride_b, ptrdiff_t x_stride_h) {
+     causalSoftmaxKernel<BLOCK_SIZE, Tdata, Tcompute>(y, x, batch, height, width, y_stride_b, y_stride_h, x_stride_b, x_stride_h);
+ }
++
++#include "softmax_register.cuh"
++
++#include "softmax_virtual.cuh"
++
++static unsigned long long iv_virtual_calls=0;
++extern "C" unsigned long long iv_softmax_virtual_calls() { return iv_virtual_calls; }
+ 
+ namespace op::causal_softmax::metax {
+ 
+@@ -80,6 +87,27 @@
+                                      const void *x,
+                                      void *stream_) const {
+     hcStream_t stream = (hcStream_t)stream_;
++
++    if (_info.dtype == INFINI_DTYPE_BF16 && _info.batch_size == 448
++        && _info.seq_len == 2048 && _info.total_seq_len == 2048
++        && _info.y_stride_i == 2048 && _info.x_stride_i == 2048
++        && _info.y_stride_b == 4194304 && _info.x_stride_b == 4194304) {
++        dim3 grid(uint32_t(_info.seq_len),uint32_t(_info.batch_size),1);
++        ++iv_virtual_calls;
++        ivCausalSoftmaxVirtual<128,__hpcc_bfloat16,float><<<grid,128,0,stream>>>(
++            (__hpcc_bfloat16*)y,(const __hpcc_bfloat16*)x,_info.batch_size,_info.seq_len,_info.total_seq_len,
++            _info.y_stride_b,_info.y_stride_i,_info.x_stride_b,_info.x_stride_i);
++        return INFINI_STATUS_SUCCESS;
++    }
++    if (_info.dtype == INFINI_DTYPE_BF16 && _info.seq_len == _info.total_seq_len
++        && ((_info.batch_size == 112 && _info.seq_len == 512)
++            || (_info.batch_size == 448 && _info.seq_len == 2048))) {
++        dim3 grid(uint32_t(_info.seq_len),uint32_t(_info.batch_size),1);
++        ivCausalSoftmaxRegister<1024,__hpcc_bfloat16,float><<<grid,1024,0,stream>>>(
++            (__hpcc_bfloat16*)y,(const __hpcc_bfloat16*)x,_info.batch_size,_info.seq_len,_info.total_seq_len,
++            _info.y_stride_b,_info.y_stride_i,_info.x_stride_b,_info.x_stride_i);
++        return INFINI_STATUS_SUCCESS;
++    }
+     if (_opaque->internal->maxThreadsPerBlock() == METAX_BLOCK_SIZE_1024) {
+         CHECK_STATUS(launchKernel<METAX_BLOCK_SIZE_1024>(
+             y, x, _info.dtype, _info.batch_size, _info.seq_len, _info.total_seq_len,
