@@ -1,0 +1,58 @@
+[
+  {
+    "name": "mlp_gradients_finite_difference_and_accumulation",
+    "passed": true,
+    "summary": {
+      "loss_error": 1.1406484951015372e-08,
+      "finite_difference_step": 1e-05,
+      "gradient_accumulation": true
+    }
+  },
+  {
+    "name": "sgd_momentum_weight_decay_against_numpy",
+    "passed": true,
+    "summary": {
+      "steps": 20,
+      "max_parameter_error": 3.6077295062497683e-07,
+      "zero_gradient_step": true,
+      "none_gradient_skipped": true
+    }
+  },
+  {
+    "name": "adamw_bias_correction_against_numpy",
+    "passed": true,
+    "summary": {
+      "steps": 20,
+      "max_parameter_error": 1.8598562745442138e-07,
+      "zero_gradient_step": true,
+      "none_gradient_skipped": true
+    }
+  },
+  {
+    "name": "sgd_native_nonlinear_training",
+    "passed": true,
+    "summary": {
+      "steps": 100,
+      "first_loss": 0.2325841784477234,
+      "last_loss": 0.03257053345441818,
+      "loss_ratio": 0.14003761421690544
+    }
+  },
+  {
+    "name": "adamw_native_nonlinear_training",
+    "passed": true,
+    "summary": {
+      "steps": 100,
+      "first_loss": 0.2325841784477234,
+      "last_loss": 0.005315481685101986,
+      "loss_ratio": 0.02285401234330613
+    }
+  },
+  {
+    "name": "autograd_optimizer_contract_guards",
+    "passed": true,
+    "summary": {
+      "non_keepdim_reduction_passed": true
+    }
+  }
+]

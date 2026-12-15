@@ -1,0 +1,44 @@
+{
+  "before": {
+    "max_abs": 2.397587776184082,
+    "mean_abs": 0.33354613914547754,
+    "rmse": 0.4244080157432528,
+    "cosine": 0.996571078927358
+  },
+  "fp32_scores": {
+    "max_abs": 0.6595888137817383,
+    "mean_abs": 0.12250430475810478,
+    "rmse": 0.15373772145019166,
+    "cosine": 0.999564077543289
+  },
+  "disabled_control": {
+    "max_abs": 2.397587776184082,
+    "mean_abs": 0.33354613914547754,
+    "rmse": 0.4244080157432528,
+    "cosine": 0.996571078927358
+  },
+  "full_fp32": {
+    "max_abs": 0.00021600723266601562,
+    "mean_abs": 3.8805168883666246e-05,
+    "rmse": 4.8798529885904004e-05,
+    "cosine": 0.9999999999539718
+  },
+  "token_after": {
+    "expected_length": 16,
+    "actual_length": 16,
+    "mismatch_count": 0,
+    "repeats": 3
+  },
+  "mmlu_subset": {
+    "before": {
+      "selected": 60,
+      "correct": 34,
+      "parsed": 59
+    },
+    "after": {
+      "selected": 60,
+      "correct": 37,
+      "parsed": 59
+    }
+  }
+}
